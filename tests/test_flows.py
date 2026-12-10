@@ -131,6 +131,13 @@ class T1_Setup(Flow):
 
 
 class T2_Plan(Flow):
+    def setUp(self):
+        self._demo_enabled = webapp.app.config["DEMO"]
+        webapp.app.config["DEMO"] = False
+
+    def tearDown(self):
+        webapp.app.config["DEMO"] = self._demo_enabled
+
     def test_generate_confirm_lock(self):  # AC-2 a/d, AC-3 a/b/d
         self.as_user(OMAR)
         code, j = self.act(DS, "generate")
@@ -512,6 +519,165 @@ class T6_LivingPlanAndAI(Flow):
         self.assertEqual((r["decision"], r["enough_info"]), ("done", True))
         r = reviewer.review(task, "photo.png", b"\x89PNG....")
         self.assertEqual((r["decision"], r["enough_info"]), ("done", False))
+
+
+class T7_GeminiAgent(Flow):
+    def test_agent_endpoint_calls_tool_agent(self):
+        from unittest.mock import patch
+
+        self.as_user(NOA)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            with patch("taskmate_agent.ask", return_value=("Task updated", {}, True)) as agent:
+                response = self.c.post(f"/api/p/{GLOW}/agent", data={"q": "Split my task"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["provider"], "Gemini agent")
+        self.assertTrue(response.get_json()["changed"])
+        agent.assert_called_once()
+
+    def test_agent_tool_call_executes_database_write(self):
+        from types import SimpleNamespace
+        from google.genai import types
+        import taskmate_agent
+
+        con = self.con()
+        try:
+            call_part = types.Part.from_function_call(
+                name="create_task", args={"title": "Agent tool-loop task", "user_id": OMAR},
+            )
+            response = SimpleNamespace(
+                function_calls=[call_part.function_call],
+                candidates=[SimpleNamespace(content=SimpleNamespace(parts=[call_part]))],
+                text=None,
+            )
+
+            class FakeModels:
+                def generate_content(self, **_kwargs):
+                    return response
+
+            class FakeClient:
+                models = FakeModels()
+
+            answer, _state, changed = taskmate_agent.run_agent(
+                con, DS, NOA, "Create a task for Omar", client=FakeClient(),
+            )
+            self.assertTrue(changed)
+            self.assertIn("Agent tool-loop task", answer)
+            task = con.execute(
+                "SELECT owner_id, agreed FROM tasks WHERE project_id=? AND title=?",
+                (DS, "Agent tool-loop task"),
+            ).fetchone()
+            self.assertEqual((task["owner_id"], task["agreed"]), (OMAR, 0))
+        finally:
+            con.close()
+
+    def test_agent_endpoint_keeps_offline_coach_without_key(self):
+        from unittest.mock import patch
+
+        self.as_user(NOA)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            response = self.c.post(f"/api/p/{GLOW}/agent", data={"q": "Did I finish my tasks?"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["provider"], "Offline assistant")
+        self.assertFalse(response.get_json()["changed"])
+
+    def test_agent_creates_draft_task_and_proposes_trade_after_split(self):
+        import taskmate_agent
+
+        con = self.con()
+        try:
+            _, active_aliases, _, _ = taskmate_agent.project_state(con, DS, NOA)
+            created = taskmate_agent.execute_tool(
+                con, DS, NOA, active_aliases, "create_task",
+                {"title": "Agent-created interview", "user_id": OMAR},
+            )
+            task = con.execute("SELECT * FROM tasks WHERE id=?", (created["task"]["id"],)).fetchone()
+            self.assertFalse(task["agreed"])
+            self.assertEqual(task["owner_id"], OMAR)
+
+            open_tasks = [t for t in S.tasks(con, GLOW)
+                          if t["owner_id"] is not None and t["agreed"] and
+                          t["stage"] in ("todo", "in_progress") and t["weight"] >= 2]
+            self.assertTrue(open_tasks)
+            source = open_tasks[0]
+            owner_id = source["owner_id"]
+            _, aliases, _, _ = taskmate_agent.project_state(con, GLOW, owner_id)
+            teammate = next(alias for alias, member_id in aliases.items() if member_id != owner_id)
+            split = taskmate_agent.execute_tool(
+                con, GLOW, owner_id, aliases, "split_task",
+                {"task_id": source["id"], "new_title": "Agent split part", "new_weight": 1},
+            )
+            new_task_id = split["task"]["id"]
+            trade = taskmate_agent.execute_tool(
+                con, GLOW, owner_id, aliases, "update_or_reassign_task",
+                {"task_id": new_task_id, "assignee": teammate},
+            )
+            self.assertTrue(trade["trade_pending"])
+            self.assertEqual(
+                con.execute("SELECT status FROM trades WHERE offered_task=?",
+                            (new_task_id,)).fetchone()["status"],
+                "pending",
+            )
+        finally:
+            con.close()
+
+    def test_agent_updates_plan_and_calendar_task(self):
+        from datetime import date, timedelta
+        import taskmate_agent
+
+        con = self.con()
+        try:
+            _, aliases, _, _ = taskmate_agent.project_state(con, DS, NOA)
+            result = taskmate_agent.execute_tool(
+                con, DS, NOA, aliases, "update_project_plan", {"brief": "Agent plan update"},
+            )
+            self.assertTrue(result["changed"])
+            self.assertEqual(S.project(con, DS)["brief"], "Agent plan update")
+
+            task = next(t for t in S.tasks(con, GLOW) if t["owner_id"] == NOA and t["agreed"]
+                        and t["stage"] in ("todo", "in_progress"))
+            deadline = date.fromisoformat(S.project(con, GLOW)["deadline"])
+            due = (deadline - timedelta(days=1)).isoformat()
+            if due == task["due"]:
+                due = (deadline - timedelta(days=2)).isoformat()
+            result = taskmate_agent.execute_tool(
+                con, GLOW, NOA, aliases, "reschedule_calendar_item",
+                {"task_id": task["id"], "due": due},
+            )
+            self.assertTrue(result["changed"])
+            self.assertEqual(S.task(con, task["id"], GLOW)["due"], due)
+        finally:
+            con.close()
+
+
+class T8_DemoPlanConfirmation(Flow):
+    def test_one_confirmation_confirms_demo_teammates(self):
+        self.assertTrue(webapp.app.config["DEMO"])
+        con = self.con()
+        project = S.project(con, DS)
+        if project["status"] != "draft":
+            S.next_part(con, DS, NOA, "Demo confirmation test")
+            project = S.project(con, DS)
+        S.add_task(con, DS, NOA, "Demo confirmation task", S.SKILLS[0], 1, project["deadline"])
+        con.close()
+
+        self.as_user(NOA)
+        code, result = self.act(DS, "confirm_weights")
+        self.assertEqual(code, 200, result)
+        self.assertTrue(result["ok"])
+        self.assertIn("Everyone confirmed", result["message"])
+
+        con = self.con()
+        try:
+            active_ids = {member["id"] for member in S.active_members(con, DS)}
+            self.assertTrue(active_ids <= S.confirmed_ids(con, DS))
+            self.assertEqual(S.project(con, DS)["status"], "locked")
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM audit WHERE project_id=? AND action='demo_auto_confirmed'",
+                            (DS,)).fetchone()[0],
+                len(active_ids) - 1,
+            )
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

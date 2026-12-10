@@ -100,7 +100,7 @@
 <aside class="chat noprint" id="chat" aria-label="TaskMate assistant" hidden>
   <header class="chat-head">
     <span class="icon-dot t-lav">{{ icon('sparkle') }}</span>
-    <div><b>TaskMate assistant</b><div class="faint">{{ assistant_name }} · coaches you, never does the work</div></div>
+    <div><b>TaskMate assistant</b><div class="faint">{{ assistant_name }} · {% if agent_enabled %}can update tasks and project plans{% else %}offline project coach{% endif %}</div></div>
     <span class="spacer"></span>
     <button class="linkbtn" id="chat-close" aria-label="Close">{{ icon('x') }}</button>
   </header>

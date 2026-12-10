@@ -109,7 +109,8 @@ def inject():
     ctx = {"me": u, "SKILLS": S.SKILLS, "STAGE_LABEL": S.STAGE_LABEL, "demo": app.config["DEMO"],
            "clock": db.now(con), "clock_offset": db.clock_offset_hours(con), "initials": initials,
            "planner_name": ai_planner.provider_name(),
-           "assistant_name": "Gemini" if os.environ.get("GEMINI_API_KEY") else "Offline assistant"}
+           "assistant_name": "Gemini agent" if os.environ.get("GEMINI_API_KEY") else "Offline assistant",
+           "agent_enabled": bool(os.environ.get("GEMINI_API_KEY"))}
     if u:
         ctx["my_projects"] = S.user_projects(con, u["id"])
         if app.config["DEMO"]:
@@ -530,6 +531,10 @@ def act(pid):
         S.require_member(con, pid, u["id"])
         S.process_timers(con, pid)
         result = ACTIONS[action](con, pid, u["id"], request.form, request.files)
+        if app.config["DEMO"] and action == "confirm_weights":
+            S.auto_confirm_demo_bots(con, pid)
+            if S.project(con, pid)["status"] == "locked":
+                result = "Everyone confirmed. The tasks are now on the board."
     except RuleError as e:
         con.rollback()
         return jsonify(ok=False, error=str(e)), 403
@@ -563,6 +568,38 @@ def chat(pid):
     except RuleError as e:
         return jsonify(ok=False, error=str(e)), 403
     return jsonify(ok=True, answer=answer, provider=used)
+
+
+@app.route("/api/p/<int:pid>/agent", methods=["POST"])
+def agent_chat(pid):
+    import taskmate_agent
+    u = current_user()
+    if not u:
+        return jsonify(ok=False, error="Please sign in again"), 401
+    con = db.get_db()
+    try:
+        S.require_member(con, pid, u["id"])
+        S.process_timers(con, pid)
+        if not os.environ.get("GEMINI_API_KEY"):
+            import assistant
+            answer, used = assistant.ask(con, pid, u["id"], request.form.get("q", ""))
+            return jsonify(ok=True, answer=answer, provider=used, changed=False)
+
+        answer, state, changed = taskmate_agent.ask(con, pid, u["id"], request.form.get("q", ""))
+    except RuleError as e:
+        return jsonify(ok=False, error=str(e)), 403
+    except taskmate_agent.MissingGeminiKey as e:
+        return jsonify(ok=False, error=str(e)), 503
+    except taskmate_agent.GeminiAPIError as e:
+        app.logger.exception("TaskMate Gemini agent failed for project %s and user %s", pid, u["id"])
+        return jsonify(ok=False, error=str(e)), 502
+    except taskmate_agent.AgentDatabaseError as e:
+        app.logger.exception("TaskMate agent database failure for project %s and user %s", pid, u["id"])
+        return jsonify(ok=False, error=str(e)), 500
+    except taskmate_agent.AgentError as e:
+        app.logger.exception("TaskMate agent failed for project %s and user %s", pid, u["id"])
+        return jsonify(ok=False, error=str(e)), 502
+    return jsonify(ok=True, answer=answer, provider="Gemini agent", state=state, changed=changed)
 
 
 @app.errorhandler(413)

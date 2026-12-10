@@ -77,9 +77,11 @@ Without a Gemini key a basic offline check is used (length + whether the file is
 
 Every project page has **Ask TaskMate** (bottom right). It answers from the team's real board:
 "What did Omar do?", "Did I finish my tasks?", "How do I manage my next task?", "My task is too big",
-"Is the workload fair?", "What is due this week?". It coaches and never does the assignment.
-With a Gemini key it answers freely (names are replaced by "Member A/B…" before anything is sent);
-without a key the offline assistant answers these question types from the same data. Each student's chat is private.
+"Is the workload fair?", "What is due this week?". With a Gemini key it can also create draft tasks,
+split your open tasks, propose reassignment trades, start tasks, change due dates, and update the project
+brief, deliverables, or deadline. Reassignment requires the teammate's approval, and draft changes still
+need team confirmation. Names are pseudonymized before project context is sent to Gemini. Without a key,
+the offline assistant answers questions and coaches, but cannot make changes. Each student's chat is private.
 
 ## The CV is the profile
 
@@ -92,22 +94,23 @@ Scanned (image-only) PDFs cannot be read; use a DOCX or a text-based PDF.
 ### Optional: real AI (Gemini)
 
 Without a key the app uses the built-in **Sample planner** (rule-based, offline, free).
-To use Gemini instead, get a free API key at https://aistudio.google.com/ and start the app with:
+To use Gemini instead, get an API key at https://aistudio.google.com/. Set `GEMINI_API_KEY` in your
+environment or in the root `.env` file (which is loaded automatically), then start the app with:
 
 ```
 set GEMINI_API_KEY=your-key-here
 python app.py
 ```
 
-(macOS/Linux: `export GEMINI_API_KEY=your-key-here`). Optional: `set GEMINI_MODEL=<model name>`
-(default `gemini-3.6-flash`). Only the brief, the deliverables and anonymous skill ratings are sent;
-no names or emails. Use synthetic data only on the free tier.
+(macOS/Linux: `export GEMINI_API_KEY=your-key-here`). `GEMINI_MODEL` is optional and can also be set in
+`.env`. The planner sends the brief, deliverables, and anonymous skill ratings; the agent sends
+pseudonymized project details. No CV contents or emails are sent. Use synthetic data only on the free tier.
 
 ## 5-minute class demo
 
 1. Sign in as **Noa** → project **Data Structures — Final Project** (Plan is a draft). Show **My CV**: Noa's profile came from her CV.
 2. **Generate AI plan** → edit one weight → watch the balance meter update; notice confirmations reset.
-3. Switch to Omar, Lior, Yael → **Confirm weights** each: after the last one the tasks go to the board automatically.
+3. In demo mode, click **Confirm weights** once: the demo teammates are auto-confirmed and the tasks go to the board.
 4. Project **GlowSync** → as **Omar**: Start "Design the Schedule screen" → Submit an empty file (refused) → submit a real file and read the AI review pop-up. Try **Split** on a task.
 5. Switch to **Lior**: accept Noa's trade (meter shows Lior now outside ±10% — the warning is the evidence) → Confirm Omar's task.
 6. Click **+24h** / **+48h** on the demo clock: pending trades expire, unreviewed submissions auto-confirm.

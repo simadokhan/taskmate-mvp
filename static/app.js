@@ -123,10 +123,13 @@
       bubble('user', q);
       const wait = bubble('assistant typing', 'Thinking…');
       const fd = new FormData(); fd.set('q', q);
-      const r = await fetch(`/api/p/${pid}/chat`, { method: 'POST', body: fd }).then(x => x.json())
+      const r = await fetch(`/api/p/${pid}/agent`, { method: 'POST', body: fd }).then(x => x.json())
         .catch(() => ({ ok: false, error: 'Could not reach TaskMate' }));
       wait.remove();
-      if (r.ok) bubble('assistant', r.answer, r.provider); else bubble('assistant', r.error || 'Something went wrong');
+      if (r.ok) {
+        bubble('assistant', r.answer, r.provider);
+        if (r.changed) setTimeout(() => window.location.reload(), 700);
+      } else bubble('assistant', r.error || 'Something went wrong');
     }
     document.getElementById('chat-open').onclick = open;
     document.getElementById('chat-close').onclick = () => { chat.hidden = true; document.body.classList.remove('chat-open'); };

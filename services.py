@@ -19,6 +19,12 @@ MAX_MEMBERS = 6
 TRADE_HOURS = 24
 CONFIRM_HOURS = 48
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+DEMO_BOT_EMAILS = frozenset({
+    "lior@taskmate.demo",
+    "noa@taskmate.demo",
+    "omar@taskmate.demo",
+    "yael@taskmate.demo",
+})
 
 
 class RuleError(Exception):
@@ -284,6 +290,67 @@ def next_part(con, pid, uid, deliverables, new_deadline=None):
     return part
 
 
+def update_project_plan(con, pid, uid, brief=None, deliverables=None, deadline=None):
+    p = project(con, pid)
+    require_member(con, pid, uid)
+    updates = {}
+    if brief is not None:
+        value = str(brief).strip()
+        if value != p["brief"]:
+            updates["brief"] = value
+    if deadline is not None:
+        value = str(deadline).strip()
+        try:
+            new_date = datetime.strptime(value, "%Y-%m-%d").date()
+            old_date = datetime.strptime(p["deadline"], "%Y-%m-%d").date()
+        except ValueError:
+            raise RuleError("Choose a valid project deadline")
+        if new_date < old_date:
+            raise RuleError("The project deadline cannot be moved earlier")
+        if value != p["deadline"]:
+            updates["deadline"] = value
+
+    plan_text = None
+    if deliverables is not None:
+        if isinstance(deliverables, (list, tuple)):
+            plan_text = "\n".join(str(item).strip() for item in deliverables if str(item).strip())
+        else:
+            plan_text = str(deliverables).strip()
+        if not plan_text:
+            raise RuleError("Project deliverables cannot be empty")
+        if p["status"] == "draft":
+            column = "deliverables" if p["part"] == 1 else "part_deliverables"
+            if plan_text != (p[column] or ""):
+                updates[column] = plan_text
+
+    starts_part = p["status"] == "locked" and plan_text is not None
+    if not updates and not starts_part:
+        return {"changed": False, "part": p["part"], "updated": []}
+
+    before = {column: p[column] for column in updates}
+    part = p["part"]
+    if starts_part:
+        part = _start_part(con, p, uid, plan_text)
+        for member in active_members(con, pid):
+            if member["id"] != uid:
+                notify(con, member["id"], pid,
+                       f"Part {part} was added. Review the new tasks on the Plan page.",
+                       f"/p/{pid}/plan")
+        updates["part"] = part
+        updates["part_deliverables"] = plan_text
+
+    if updates:
+        columns = list(updates)
+        assignments = ", ".join(f"{column}=?" for column in columns)
+        con.execute(f"UPDATE projects SET {assignments} WHERE id=?",
+                    tuple(updates[column] for column in columns) + (pid,))
+        if p["status"] == "draft" and not starts_part:
+            _bump_draft(con, pid)
+        log(con, pid, uid, "project_plan_updated", before=before, after=updates)
+    con.commit()
+    return {"changed": True, "part": part, "updated": list(updates)}
+
+
 def generate_plan(con, pid, uid):
     p = project(con, pid)
     _require_draft(p)
@@ -311,22 +378,27 @@ def generate_plan(con, pid, uid):
     return provider, len(suggestions)
 
 
-def add_task(con, pid, uid, title, skill, weight, due, description=""):
+def add_task(con, pid, uid, title, skill, weight, due, description="", owner_id=None):
     p = project(con, pid)
     require_member(con, pid, uid)
     title = title.strip()
     if not title:
         raise RuleError("Give the task a title")
     _check_task_fields(p, skill, weight, due)
+    if owner_id is not None and owner_id not in [m["id"] for m in active_members(con, pid)]:
+        raise RuleError("The assignee must be an active project member")
     if p["status"] != "draft":  # adding to an agreed plan opens a new part (C5)
         _start_part(con, p, uid, "")
         p = project(con, pid)
-    cur = con.execute("INSERT INTO tasks(project_id, title, description, skill, weight, due, created_at, agreed, part) "
-                      "VALUES (?,?,?,?,?,?,?,0,?)", (pid, title[:120], description[:300], skill, int(weight), due,
-                                                     iso(now(con)), p["part"]))
+    cur = con.execute("INSERT INTO tasks(project_id, title, description, skill, weight, due, owner_id, created_at, "
+                      "agreed, part) VALUES (?,?,?,?,?,?,?,?,0,?)",
+                      (pid, title[:120], description[:300], skill, int(weight), due, owner_id, iso(now(con)),
+                       p["part"]))
     _bump_draft(con, pid)
-    log(con, pid, uid, "task_created", cur.lastrowid, after={"title": title, "weight": int(weight)})
+    log(con, pid, uid, "task_created", cur.lastrowid,
+        after={"title": title, "weight": int(weight), "owner": owner_id})
     con.commit()
+    return cur.lastrowid
 
 
 def _check_task_fields(p, skill, weight, due):
@@ -360,6 +432,21 @@ def edit_draft_task(con, pid, uid, tid, title, skill, weight, due):
                 (after["title"], skill, int(weight), due, tid))
     _bump_draft(con, pid)
     log(con, pid, uid, "draft_task_edited", tid, before, after)
+    con.commit()
+
+
+def assign_draft_task(con, pid, uid, tid, owner_id):
+    p = project(con, pid)
+    require_member(con, pid, uid)
+    _require_draft(p)
+    t = _draft_task(con, pid, tid)
+    if owner_id not in [m["id"] for m in active_members(con, pid)]:
+        raise RuleError("The assignee must be an active project member")
+    if t["owner_id"] == owner_id:
+        return
+    con.execute("UPDATE tasks SET owner_id=? WHERE id=?", (owner_id, tid))
+    _bump_draft(con, pid)
+    log(con, pid, uid, "draft_task_assigned", tid, {"owner": t["owner_id"]}, {"owner": owner_id})
     con.commit()
 
 
@@ -418,6 +505,43 @@ def confirm_weights(con, pid, uid):
         return "Everyone confirmed. The tasks are now on the board."
     con.commit()
     return None
+
+
+def auto_confirm_demo_bots(con, pid):
+    p = project(con, pid)
+    if p["status"] != "draft" or not any(not task["agreed"] for task in tasks(con, pid)):
+        return False
+
+    active = active_members(con, pid)
+    active_ids = {member["id"] for member in active}
+    bot_ids = {
+        member["id"] for member in active
+        if str(member["email"]).casefold() in DEMO_BOT_EMAILS
+    }
+    if not bot_ids:
+        return False
+
+    confirmed = confirmed_ids(con, pid)
+    changed = False
+    for member in active:
+        if member["id"] not in bot_ids or member["id"] in confirmed:
+            continue
+        con.execute("INSERT INTO confirmations(project_id, user_id, draft_version) VALUES (?,?,?) "
+                    "ON CONFLICT(project_id, user_id) DO UPDATE SET draft_version=excluded.draft_version",
+                    (pid, member["id"], p["draft_version"]))
+        log(con, pid, "demo", "demo_auto_confirmed",
+            after={"member_id": member["id"], "draft_version": p["draft_version"], "simulated": True})
+        confirmed.add(member["id"])
+        changed = True
+
+    if active_ids <= confirmed_ids(con, pid):
+        _agree_part(con, pid, "demo")
+        con.commit()
+        return True
+    if changed:
+        con.commit()
+        return True
+    return False
 
 
 def confirmed_ids(con, pid):
@@ -669,6 +793,7 @@ def propose_trade(con, pid, uid, offered, to_user, requested=None):
                                                          "requested_task": requested or None})
     notify(con, to_user, pid, "You have a new trade request (expires in 24 h).", f"/p/{pid}/tasks")
     con.commit()
+    return cur.lastrowid
 
 
 def answer_trade(con, pid, uid, trade_id, accept):
